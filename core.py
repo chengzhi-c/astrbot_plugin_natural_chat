@@ -169,8 +169,18 @@ class NaturalChatCore:
         self._pending_yield: dict[str, tuple[float, str]] = {}
 
     async def on_llm_request(self, event: MessageEventProtocol, req: ProviderRequestProtocol) -> None:
+        self.prepare_request(event, req)
+
+    def prepare_request(
+        self,
+        event: MessageEventProtocol,
+        req: ProviderRequestProtocol,
+        *,
+        track_request: bool = True,
+    ) -> None:
+        """Apply one request's rules and dynamic hint to a host prompt object."""
         session_id = unified_origin(event)
-        yield_reason = self._yield_reason(session_id, event, update=True)
+        yield_reason = self._yield_reason(session_id, event, update=track_request)
         effective_active = not yield_reason and self._is_effectively_active(session_id, event)
 
         hint = ""
@@ -204,34 +214,34 @@ class NaturalChatCore:
         else:
             stable_result = StableRewriteResult(text="", injected=False, removed=0, ambiguous=False)
 
-        self.stats.record_request(stable_result.injected, bool(injected_hint))
-        # 只记真正删掉的：删不掉的块（ambiguous / 找不到尾锚点）下一轮还会被统计一次，
-        # 累加会一路虚增，把 /natural stats 变成假信号。
-        self.stats.stale_blocks_removed += (
-            stable_result.removed + context_result.stable_removed + context_result.runtime_removed
-        )
+        if track_request:
+            self.stats.record_request(stable_result.injected, bool(injected_hint))
+            # 只记真正删掉的：删不掉的块（ambiguous / 找不到尾锚点）下一轮还会被统计一次，
+            # 累加会一路虚增，把 /natural stats 变成假信号。
+            self.stats.stale_blocks_removed += (
+                stable_result.removed + context_result.stable_removed + context_result.runtime_removed
+            )
 
-        if self.cfg.debug_log:
-            self._log_injection(session_id or "<unknown>", stable_result, context_result, injected_hint)
+        if track_request and self.cfg.debug_log:
+            self._log_injection(stable_result, context_result, injected_hint)
 
     def _log_injection(
         self,
-        session_id: str,
         stable_result: StableRewriteResult,
         context_result: ContextRewriteResult,
         injected_hint: str,
     ) -> None:
         # 用 info 而非 debug：debug_log 开关已是显式开启，再打 debug 会被日志级别二次过滤成不可观察。
-        # 不打印提示正文与避用项：其中可能含用户配置的自定义词与模型回复片段。
-        logger.info("injection rewrite for %s", session_id)
+        # 不打印会话标识、提示正文或避用项，避免将会话信息和用户配置写入日志。
+        logger.info("injection rewrite")
         if stable_result.injected:
             logger.info("stable rules injected into system_prompt (marker=%s)", STABLE_RULE_MARKER)
         if injected_hint:
-            logger.info("runtime hint injected for %s", session_id)
+            logger.info("runtime hint injected")
         if stable_result.removed or context_result.stable_removed or context_result.runtime_removed:
-            logger.info("stale own injection removed for %s", session_id)
+            logger.info("stale own injection removed")
         if stable_result.ambiguous or context_result.runtime_ambiguous:
-            logger.info("ambiguous own marker kept for %s", session_id)
+            logger.info("ambiguous own marker kept")
 
     async def on_llm_response(self, event: MessageEventProtocol, resp: LLMResponseProtocol) -> None:
         session_id = unified_origin(event)
@@ -248,7 +258,8 @@ class NaturalChatCore:
 
         cliches = detect_cliches(text, self.store.custom_cliches, user_text=event_text(event))
         for cliche in cliches:
-            self.stats.signal_hits[cliche] = self.stats.signal_hits.get(cliche, 0) + 1
+            signal = "自定义避用词" if cliche in self.store.custom_cliches else cliche
+            self.stats.signal_hits[signal] = self.stats.signal_hits.get(signal, 0) + 1
 
         # 入库截断在 store 内按 MAX_AVOID_ITEMS 执行，故可靠性信号须先排序再传入，
         # 否则档 1 会被同轮的观感项挤出名额（注入侧排序发生在截断之后，救不回来）。
@@ -256,8 +267,8 @@ class NaturalChatCore:
         self.stats.avoid_openers_seen += await self.store.record_response(session_id, text, ordered)
 
         if self.cfg.debug_log:
-            # 只记数量：命中项里可能有用户配置的自定义词原文
-            logger.info("response recorded for %s: %d signals", session_id, len(ordered))
+            # 只记数量：命中项里可能有用户配置的自定义词原文。
+            logger.info("response recorded: %d signals", len(ordered))
 
     async def set_session_enabled(self, session_id: str, enabled: bool) -> bool:
         return await self.store.set_enabled(session_id, enabled)

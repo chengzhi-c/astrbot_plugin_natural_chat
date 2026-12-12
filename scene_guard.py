@@ -38,11 +38,32 @@ _TONE_MARKERS = re.compile(
     r"|(?:写|说|表达|改)得?(?:更)?(?:自然|口语|随和|亲切|正式|委婉|简洁|生动)(?:一?点|一?些|些)?(?![\u4e00-\u9fff])"
     r"|(?:口语化|自然化|拟人化)(?:一?点|一?些|些)?(?![\u4e00-\u9fff])"
 )
+_CODE_TASK_TARGET = r"(?:代码|脚本|程序|函数|命令|配置|正则|SQL)"
+_CODE_EDIT_ACTION = r"(?:改|写|编辑|优化|修复|重构|调整|修改|润色|改写|重写|顺一下|顺顺|理顺)"
+_CODE_EDIT_REQUEST = re.compile(
+    rf"{_CODE_TASK_TARGET}[^，。；！？\n]{{0,8}}{_CODE_EDIT_ACTION}"
+    rf"|^(?:(?:帮我|请|麻烦)(?:把|将)?|(?:把|将))?"
+    rf"{_CODE_EDIT_ACTION}[^，。；！？\n]{{0,8}}{_CODE_TASK_TARGET}",
+    re.IGNORECASE,
+)
 _DEMO_TARGET = re.compile(r"这段话|这段文字|这段|这篇|这份|这封|这条|这句|这稿|稿子|文字|文档")
 _FORMAL_ARTIFACT = re.compile(r"文书|声明|公文|稿件|稿子|邮件|文案|申请|通知|纪要")
 # 任意位置匹配：转手文本前面常带「[图片]」「@某人」这类前缀
 _PASTE_BODY = re.compile(r"(?:^|[\s\]）)])(?:原文|内容|全文)如下")
-_PASTE_TASK = re.compile(r"润色|改写|重写|翻译|总结|摘要|归纳|校对|精简|扩写|改一下|改改|顺一下")
+_PASTE_TASK_ACTION = r"(?:润色|改写|重写|翻译|总结|摘要|归纳|校对|精简|扩写|改一下|改改|顺一下|分析|解释|说明|判断|评估|检查|审查|看看|看下|讲讲|给出|指出)"
+_PASTE_TARGET = r"(?:这段|这篇|这份|这封|这条|这句|这|该|它|其中|上面|上述|全文|原文|内容|问题|原因)"
+_PASTE_SENTENCE_END = "。！？.!?"
+_PASTE_TASK_SEPARATOR = "，。；！？,;.!?"
+_PASTE_TASK = re.compile(
+    rf"(?:^|[{_PASTE_SENTENCE_END}\n])\s*(?:帮我|请|麻烦)(?:把|将)?"
+    rf"[^{_PASTE_TASK_SEPARATOR}\n]{{0,12}}{_PASTE_TASK_ACTION}"
+    rf"[^{_PASTE_SENTENCE_END}\n]*[{_PASTE_SENTENCE_END}\s]*$"
+    rf"|(?:^|[{_PASTE_SENTENCE_END}\n])\s*(?:顺便|另外)?{_PASTE_TASK_ACTION}(?:一下|下)?"
+    rf"(?:{_PASTE_TARGET}[^{_PASTE_SENTENCE_END}\n]*)?"
+    rf"[{_PASTE_SENTENCE_END}\s]*$"
+    rf"|(?:^|[{_PASTE_SENTENCE_END}\n])\s*(?:这|它|其中).{{0,4}}"
+    rf"(?:是什么|什么意思|是什么意思|怎么回事|为何|为什么)[？?{_PASTE_SENTENCE_END}\s]*$"
+)
 
 
 def is_tone_request(text: str) -> str | None:
@@ -50,12 +71,18 @@ def is_tone_request(text: str) -> str | None:
     stripped = text.strip()
     if not stripped:
         return None
-    if _TONE_MARKERS.search(stripped) or (
+    paste_marker = _PASTE_BODY.search(stripped)
+    if len(stripped) >= PASTE_YIELD_MIN_CHARS and paste_marker:
+        return None if _PASTE_TASK.search(stripped) else "copy"
+
+    tone_rewrite = _TONE_MARKERS.search(stripped) or (
         _TONE_ACTION.search(stripped) and (_DEMO_TARGET.search(stripped) or _FORMAL_ARTIFACT.search(stripped))
-    ):
+    )
+    # 技术产物的修改属于日常工作请求，继续使用插件规则。
+    if _CODE_EDIT_REQUEST.search(stripped):
+        return None
+    if tone_rewrite:
         return "tone"
-    if len(stripped) >= PASTE_YIELD_MIN_CHARS and _PASTE_BODY.search(stripped) and not _PASTE_TASK.search(stripped):
-        return "copy"
     return None
 
 

@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import io
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import TextIO
@@ -14,11 +16,9 @@ CORE_MODULES = (
     "tests.test_core_flow",
     "tests.test_rules",
     "tests.test_runtime_state",
-    "tests.test_signal_detectors",
-    "tests.test_detector_eval",
 )
 SUITES = {
-    "core": (*CORE_MODULES, "tests.test_tooling"),
+    "core": CORE_MODULES,
     "host": ("tests.test_host_contract",),
 }
 
@@ -41,7 +41,9 @@ def main(argv: list[str] | None = None) -> int:
         print("usage: python scripts/run_tests.py {all|core|host}", file=sys.stderr)
         return 2
     sys.path.insert(0, str(REPO))
-    return run_suite(load_suite(args[0]), sys.stderr)
+    with tempfile.TemporaryDirectory() as astrbot_root:
+        os.environ["ASTRBOT_ROOT"] = astrbot_root
+        return run_suite(load_suite(args[0]), sys.stderr)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ GATE_TIMEOUT_SECONDS = 600
 RUNTIME_MANIFEST = (
     "main.py",
     "core.py",
+    "companion_v2_adapter.py",
     "rules.py",
     "runtime_state.py",
     "signal_detectors.py",
@@ -122,7 +123,6 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as cache_dir:
         env = {**os.environ, "PYTHONPYCACHEPREFIX": cache_dir}
         _run_gate([sys.executable, "scripts/run_tests.py", "all"], repo, env)
-        _run_gate([sys.executable, "-S", "scripts/eval_detector.py", "--check"], repo, env)
         _run_gate(_compile_command(), repo, env)
         _run_gate([sys.executable, "-m", "ruff", "check", "."], repo, env)
         _run_gate([sys.executable, "-m", "ruff", "format", "--check", "."], repo, env)

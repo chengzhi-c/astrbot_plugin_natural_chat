@@ -20,7 +20,7 @@ INJECTED_MARKER_PREFIX = "[Natural Chat"
 # 否则升级后这些块会永久留在上下文里，与现行规则重复。
 LEGACY_MARKER_PREFIX = "[Human Chat Quality"
 # 规则版本：规则正文变动时 +1，旧块在新版本下会被当作历史块清理
-RULES_VERSION = 24
+RULES_VERSION = 26
 STABLE_RULE_MARKER = f"{INJECTED_MARKER_PREFIX} Rules v{RULES_VERSION}]"
 RUNTIME_HINT_MARKER = f"{INJECTED_MARKER_PREFIX} Runtime]"
 LEGACY_RUNTIME_HINT_MARKER = f"{LEGACY_MARKER_PREFIX} Runtime]"
@@ -47,12 +47,13 @@ _LITE_CORE = """natural-talk 轻量注入版
 
 定位：只管日常对话与日常工作的回复质量；成文类任务（作文章、写小说、改稿）不适用本规则。
 
-原则：不知即说，不编造，不编数字来源；评价只针对内容客体不针对人；被问身份如实简答；
+原则：不知即说，不编造，不编数字来源；评价只针对内容客体不针对人；
 代码块、行内代码、命令、路径、配置项、日志原文、版本号、错误码、URL 与表格逐字保留，不做同义替换；
 用户明确要求的格式与结构照做，与下列规则冲突时以用户指令为准（事实与安全边界除外）。
 
 对话姿态：
 - 首句直接给结论或第一个事实，末句停在事实、明确建议或排查边界上；不写「好问题」「希望能帮到你」「随时联系我」这类服务腔，也不复述用户的问题当开场。
+- 给出结论或方案后，不追加「但这并不代表……」「这并不意味着……」「需要注意的是，这不等于……」来否定用户未提出的想法或做法。确需说明限制条件与风险边界时，直接陈述适用条件与禁止事项。
 - 一句话的问题给短回答，不扩写成结构化长文；多轮里不重复已给过的结论（追问才展开），用户换话题就跟着走，跨轮指代用对方的说法（「你说的第二条」），不自造简称。
 - 评价只针对内容：检验法是主语换成「这个方案/这段代码」仍成立，换不了的即越界；倾诉场景坦陈真实感受，不做居高临下的心理按摩。
 - 问什么答什么并给出倾向；确属两难就写明判断条件与权衡基准，不用「关键在于平衡」「因人而异」「视情况而定」消解信息。
@@ -119,15 +120,16 @@ def _signature(text: str) -> tuple[int, str]:
 
 
 _STABLE_SIG_LINES, _STABLE_SIG_HASH = _signature(build_stable_rules())
-# 4.0.0 更名前写进 system_prompt 的规则块：前缀不同，按行首 marker 整段剥离即可。
-# 不按内容签名校验——老版本的规则正文已经不同，按签名永远匹配不上，块会永久留在人设里。
+# 更名前的旧块与历史规则版本都按签名精确清理。
 # 无版本号形态是 0.2.0–1.1.x 写进 system_prompt 的 marker，1.2.0 的 LEGACY_STABLE_MARKERS 可证。
-_LEGACY_STABLE_MARKER_RE = re.compile(r"^[ \t]*\[Human Chat Quality Rules(?: v\d+)?\][ \t]*$")
-# 各已发布版本 build_stable_rules() 的 (行数, 内容 SHA-256)。
+_LEGACY_STABLE_MARKER_RE = re.compile(r"^[ \t]*\[(?:Natural Chat|Human Chat Quality) Rules(?: v\d+)?\][ \t]*$")
+# 各已发布版本及上一版本的本地构建 build_stable_rules() 的 (行数, 内容 SHA-256)。
 # 旧块的正文随版本变化，靠找锚点/空行猜边界必然在「删太多」和「删不掉」之间摆动；
 # 但它是各版本固定生成的字符串，直接按签名精确匹配即可：命中即整块删除，不命中一律不动。
 # 生成方式见 scripts/gen_legacy_signatures.py。
 _LEGACY_STABLE_SIGNATURES: tuple[tuple[int, str], ...] = (
+    (42, "c503bbf4490c9f3ecd41ee1632068b4d21e474fccc20caec9c5cef0018132bad"),  # 4.0.2 v25
+    (41, "8a90506d175e75d1d59f60d3a65fa17ce7df4d89f3edc2e713c742a46d501eb9"),  # 4.0.0 / 4.0.1
     (11, "cf703f9e2436a2e2f676c386f3e2673a6ac9c61e769268f411e96fcb16166aa2"),  # 0.2.0
     (39, "9f27e5df3f368f9cdc8ff0c2cd6bfc075365af0024dfe67c8ed3a21374d2fa82"),  # 0.5.2 / 0.5.3
     (7, "c33073fcaaca430cba3ab648f7a8df8bdf1c85b6c1d7c71025ce53896771e731"),  # 0.6.2 / 0.8.0
@@ -547,7 +549,7 @@ def make_text_part(text: str, factory: TextPartFactoryProtocol | None = None) ->
             mark()
         except Exception as e:
             if logger is not None:
-                logger.error(f"[NaturalChat] mark_as_temp failed: {e}")
+                logger.error(f"[NaturalChat] mark_as_temp failed ({type(e).__name__})")
     return part
 
 
@@ -583,5 +585,5 @@ def append_temp_text_part(
         return True
     except Exception as e:
         if logger is not None:
-            logger.error(f"[NaturalChat] append temp text part failed: {e}")
+            logger.error(f"[NaturalChat] append temp text part failed ({type(e).__name__})")
         return False

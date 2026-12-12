@@ -30,6 +30,7 @@ from .constants import (
     STATE_SAVE_DEBOUNCE_SECONDS,
 )
 from .protocols import MessageEventProtocol
+from .signal_detectors import signal_names
 
 
 def _now() -> float:
@@ -40,10 +41,12 @@ def _now() -> float:
 # 配置文件里的自定义避用词落盘时改用「序号:指纹」标签，避免用户配置的敏感词写进状态文件。
 CUSTOM_CLICHE_TAG = "<custom:"
 _TAG_INDEX_RE = re.compile(r"<custom:(\d+):([0-9a-f]{8})>")
+_BUILTIN_SIGNAL_NAMES = signal_names()
+STATE_SCHEMA_VERSION = 1
 
 
 def _fingerprint(text: str) -> str:
-    """内容指纹：只用来校验标签与词的对应关系，不可逆，不泄露原文。"""
+    """内容指纹用于校验标签与配置词的对应关系，状态文件不直接保存词条原文。"""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
 
 
@@ -100,16 +103,28 @@ class RuntimeStateStore:
         self._save_task: asyncio.Task[None] | None = None
         self._save_waiting = False
         self._save_failed = False
+        self._load_failed = False
         self._load()
+        if self.has_pending_save and not self._load_failed:
+            try:
+                self._write_snapshot_sync(self._snapshot_unlocked())
+            except Exception as e:
+                self._save_failed = True
+                if logger is not None:
+                    logger.warning(f"[NaturalChat] state save failed ({type(e).__name__})")
+            else:
+                self._saved_generation = self._generation
 
     def get(self, session_id: str) -> SessionState:
         return self.sessions.get(session_id, SessionState())
 
     @property
     def has_pending_save(self) -> bool:
-        return self._generation > self._saved_generation
+        return self._load_failed or self._generation > self._saved_generation
 
     async def flush(self) -> bool:
+        if self._load_failed:
+            return False
         async with self._write_lock:
             async with self._state_lock:
                 if not self.has_pending_save:
@@ -121,7 +136,7 @@ class RuntimeStateStore:
                 await asyncio.to_thread(self._write_snapshot_sync, payload)
             except Exception as e:
                 if logger is not None and not self._save_failed:
-                    logger.warning(f"[NaturalChat] state save failed: {e}")
+                    logger.warning(f"[NaturalChat] state save failed ({type(e).__name__})")
                 self._save_failed = True
                 return False
             async with self._state_lock:
@@ -217,7 +232,7 @@ class RuntimeStateStore:
     ) -> int:
         """接纳一次回复并合并动态提示清单；返回本次新增的避用项数（0 = 无新增或空文本）。
 
-        落盘状态以 has_pending_save/flush 为准，返回值不代表写盘结果。
+        返回值统计本次新增的避用项数，写盘状态通过 has_pending_save/flush 查询。
         """
         text = re.sub(r"\s+", " ", (response_text or "")).strip()
         if not text:
@@ -228,7 +243,11 @@ class RuntimeStateStore:
             state.last_response_at = _now()
             state.updated_at = state.last_response_at
             opener = extract_opener(text)
-            if opener:
+            folded_opener = opener.casefold()
+            if opener and not any(
+                custom.casefold() in folded_opener or folded_opener in custom.casefold()
+                for custom in self.custom_cliches
+            ):
                 state.recent_openers = [opener, *state.recent_openers][: self.recent_reply_window]
             # 两路合并进动态提示清单：① 本轮命中的高置信度信号；② 最近窗口里高频重复的开头。
             # 检测只发生一次（调用方负责），store 只做合并，保证信号不被重复计入。
@@ -238,7 +257,7 @@ class RuntimeStateStore:
             previous = set(state.avoid_openers)
             merged: list[str] = []
             for item in [*detected_cliches, *repeated]:
-                # 长度与去重都按原文判定：落盘形态是标签，标签长度不代表内容长度
+                # 长度与去重都按原文判定：落盘标签只用于引用词条。
                 if not item or len(item) > MAX_AVOID_ITEM_LEN:
                     continue
                 persisted = self._persisted_name(item)
@@ -258,79 +277,128 @@ class RuntimeStateStore:
         try:
             file_mtime = self.state_path.stat().st_mtime
             raw = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except Exception:
-            self._backup_corrupt_state_file()
+        except FileNotFoundError:
+            return
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+            if self._backup_corrupt_state_file():
+                self._generation += 1
+            else:
+                self._load_failed = True
             self.sessions = {}
             self.runtime_disabled = set()
             return
+        except OSError as e:
+            self._load_failed = True
+            if logger is not None:
+                logger.warning(f"[NaturalChat] state file unreadable; persistence paused ({type(e).__name__})")
+            return
         if not isinstance(raw, dict):
-            self._backup_corrupt_state_file()
+            if self._backup_corrupt_state_file():
+                self._generation += 1
+            else:
+                self._load_failed = True
             if logger is not None:
                 logger.warning(f"[NaturalChat] state file root is not an object, reset ({type(raw).__name__})")
             self.sessions = {}
             self.runtime_disabled = set()
             return
 
-        backed_up = False
+        sessions = raw.get("sessions", {})
+        if not isinstance(sessions, dict):
+            if self._backup_corrupt_state_file():
+                self._generation += 1
+            else:
+                self._load_failed = True
+            if logger is not None:
+                logger.warning(f"[NaturalChat] sessions is not an object, reset ({type(sessions).__name__})")
+            self.sessions = {}
+            self.runtime_disabled = set()
+            return
+
+        migrate_recent_openers = raw.get("schema_version") != STATE_SCHEMA_VERSION
+        if migrate_recent_openers:
+            self._generation += 1
+        state_repaired = False
         try:
             raw_disabled = raw.get("disabled_sessions") or []
             if isinstance(raw_disabled, list):
                 self.runtime_disabled = {str(item) for item in raw_disabled}
             else:
                 # 条目级畸形：备份现场并跳过，不触发全清（与 sessions 单条容错一致）
-                if not backed_up:
-                    self._backup_corrupt_state_file()
-                    backed_up = True
+                state_repaired = True
                 self.runtime_disabled = set()
                 if logger is not None:
                     logger.warning(
                         f"[NaturalChat] disabled_sessions malformed ({type(raw_disabled).__name__}), skipped"
                     )
-            sessions = raw.get("sessions", {})
-            if not isinstance(sessions, dict):
-                raise TypeError(f"sessions must be a dict, got {type(sessions).__name__}")
             loaded: dict[str, SessionState] = {}
             skipped = 0
             for session_id, value in sessions.items():
                 if not isinstance(value, dict):
                     # 条目级畸形：备份现场一次并跳过坏键，其余会话不受影响
-                    if not backed_up:
-                        self._backup_corrupt_state_file()
-                        backed_up = True
+                    state_repaired = True
                     skipped += 1
                     continue
                 try:
                     state = _state_from_dict(value, self.recent_reply_window)
                 except (AttributeError, TypeError, ValueError):
-                    if not backed_up:
-                        self._backup_corrupt_state_file()
-                        backed_up = True
+                    state_repaired = True
                     skipped += 1
                     continue
                 if state.updated_at is None and state.last_response_at is None:
                     state.updated_at = file_mtime
-                # 旧版本把自定义词原文直接落盘过：加载时就地转成标签，否则升级用户的敏感词会一直留在文件里。
+                previous_recent_openers = state.recent_openers
+                # 旧状态的近期窗口首次升级时清空，避免已删除的自定义词原文残留在窗口里。
+                # avoid_openers 中仍有效的自定义词改为标签，否则升级用户的敏感词会一直留在文件里。
                 # 改写发生时要标记待落盘，否则 flush 因无变更而跳过，原文继续留在磁盘上。
-                tagged = [self._persisted_name(item) for item in state.avoid_openers]
+                tagged = []
+                for item in state.avoid_openers:
+                    if item in self._custom_index:
+                        tagged.append(self._persisted_name(item))
+                    elif (
+                        item in _BUILTIN_SIGNAL_NAMES
+                        or item in OPENER_PREFIXES
+                        or (item.startswith(CUSTOM_CLICHE_TAG) and self.resolve_name(item))
+                    ):
+                        tagged.append(item)
+                if migrate_recent_openers:
+                    state.recent_openers = []
+                else:
+                    sensitive_prefixes = tuple(value.casefold() for value in self.custom_cliches)
+                    state.recent_openers = [
+                        opener
+                        for opener in state.recent_openers
+                        if not any(
+                            value in opener.casefold() or opener.casefold() in value for value in sensitive_prefixes
+                        )
+                    ]
                 if tagged != state.avoid_openers:
                     state.avoid_openers = tagged
+                    self._generation += 1
+                if state.recent_openers != previous_recent_openers:
                     self._generation += 1
                 loaded[str(session_id)] = state
             if skipped and logger is not None:
                 logger.warning(f"[NaturalChat] skipped {skipped} malformed session entries")
             self.sessions = loaded
             self._prune_expired()
+            if state_repaired:
+                if self._backup_corrupt_state_file():
+                    self._generation += 1
+                else:
+                    self._load_failed = True
         except Exception as e:
-            if not backed_up:
-                self._backup_corrupt_state_file()
+            self._backup_corrupt_state_file()
+            self._load_failed = True
             self.sessions = {}
             self.runtime_disabled = set()
             if logger is not None:
-                logger.warning(f"[NaturalChat] state file reset due to load failure: {e}")
+                logger.warning(f"[NaturalChat] state file reset due to load failure ({type(e).__name__})")
 
     def _snapshot_unlocked(self) -> dict[str, Any]:
         return {
             "disabled_sessions": sorted(self.runtime_disabled),
+            "schema_version": STATE_SCHEMA_VERSION,
             "sessions": {
                 session_id: _state_to_dict(state, self.recent_reply_window)
                 for session_id, state in sorted(self.sessions.items())
@@ -366,28 +434,31 @@ class RuntimeStateStore:
             timestamp = state.updated_at if state.updated_at is not None else state.last_response_at
             if timestamp is None or timestamp >= cutoff:
                 retained[session_id] = state
+        if len(retained) != len(self.sessions):
+            self._generation += 1
         self.sessions = retained
 
-    def _backup_corrupt_state_file(self) -> None:
+    def _backup_corrupt_state_file(self) -> bool:
         if not self.state_path.exists():
-            return
+            return False
         timestamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns()}"
         backup_path = self.state_path.with_name(f"{self.state_path.stem}.corrupt.{timestamp}{self.state_path.suffix}")
         try:
             shutil.copy2(self.state_path, backup_path)
-        except Exception:
-            return
+        except OSError:
+            return False
         # 只保留最近 5 份损坏备份，防止磁盘被时间戳文件堆满
         # 按 (mtime, name) 双键排序，杜绝同秒低精度文件系统上的排序抖动
         try:
             backups = sorted(
                 self.state_path.parent.glob(f"{self.state_path.stem}.corrupt.*{self.state_path.suffix}"),
-                key=lambda p: (p.stat().st_mtime, p.name),
+                key=lambda path: (path.stat().st_mtime, path.name),
             )
             for old in backups[:-5]:
                 old.unlink()
         except OSError:
             pass
+        return True
 
 
 # ===== 会话身份与禁用匹配 =====
@@ -439,7 +510,7 @@ def group_id_from_event(event: MessageEventProtocol) -> str:
                 return str(value).strip()
         except Exception as e:
             if logger is not None:
-                logger.debug(f"[NaturalChat] get_group_id failed: {e}")
+                logger.debug(f"[NaturalChat] get_group_id failed ({type(e).__name__})")
     return _parse_group_id_from_origin(unified_origin(event))
 
 
